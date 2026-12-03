@@ -11,3 +11,4 @@ data/.telegram_login_state.json
 data/*.log
 .DS_Store
 data/*.lock
+data/dead_sessions_*/

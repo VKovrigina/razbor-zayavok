@@ -2,20 +2,66 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
 import requests
 
-from amo.actions import create_manager_task, extract_lead_data, move_to_blocked
+from amo.actions import add_note, create_manager_task, extract_lead_data, move_to_blocked
 from amo.client import amo_client
 from config import settings
 from core import state_machine, templates
+from cases.amo_retry import amo_with_retries
 from db import repository as repo
+from db.models import Deal, Status
 from reporting import watchdog
 from reporting import webhook as report_webhook
 
 logger = logging.getLogger(__name__)
 
 _KV_AUTH_ERROR_REPORTED = "amocrm_auth_error_reported"
+
+# Повторная заявка клиента, пока бот ещё ведёт старую (ждёт ответа), в течение этого окна —
+# дубль: старая сделка остаётся рабочей, клиенту повторно не пишем (решено 2026-12-03,
+# @marcus3214 получил 3 приветствия за час). Позже окна или если старая уже закрыта — новая
+# заявка заменяет старую, как раньше.
+_DUPLICATE_MERGE_WINDOW = timedelta(hours=24)
+_MERGEABLE_STATUSES = {Status.NEW, Status.AWAITING_REPLY_1, Status.AWAITING_REPLY_2}
+
+
+def _is_recent_duplicate(old: Deal) -> bool:
+    if old.status not in _MERGEABLE_STATUSES:
+        return False
+    created = datetime.fromisoformat(old.created_at)
+    return datetime.now(timezone.utc) - created < _DUPLICATE_MERGE_WINDOW
+
+
+async def _merge_duplicate(old: Deal, deal_id: int, data: dict) -> None:
+    """Новая сделка — дубль старой: локально блокируем новую, описание задачи дописываем в старую
+    (попадёт в ТЗ для партнёров), в amoCRM — новая в «Блок» и примечания в обе. Шаги amoCRM
+    best-effort: клиенту в любом случае ничего не отправляется."""
+    logger.warning(
+        "Сделка %s: повторная заявка клиента в течение 24 ч — дубль сделки %s, клиенту не пишем",
+        deal_id, old.deal_id,
+    )
+    repo.block_duplicate(deal_id, old.deal_id)
+    new_case = (data["case_text"] or "").strip()
+    if new_case and new_case != (old.case_text or "").strip():
+        repo.append_case_text(old.deal_id, f"Из повторной заявки: {new_case}")
+    steps = (
+        (move_to_blocked, (deal_id,), "перевести дубль на этап 'Блок'"),
+        (add_note, (deal_id, templates.duplicate_note_for_new(old.deal_id)), "примечание в дубль"),
+        (
+            add_note,
+            (old.deal_id, templates.duplicate_note_for_kept(
+                deal_id, data["stack_text"], data["case_text"])),
+            "примечание в рабочую сделку",
+        ),
+    )
+    for func, args, what in steps:
+        try:
+            await amo_with_retries(func, *args)
+        except Exception:
+            logger.exception("Сделка %s: не удалось %s (дубль сделки %s)", deal_id, what, old.deal_id)
 
 
 async def poll_once() -> None:
@@ -39,6 +85,19 @@ async def poll_once() -> None:
         conflict = repo.find_conflicting_active_deal(
             data["telegram_username"], data["email_address"], exclude_deal_id=deal_id
         )
+
+        if conflict and _is_recent_duplicate(conflict):
+            repo.create_deal_new(
+                deal_id,
+                data["contact_id"],
+                data["contact_name"],
+                data["telegram_username"],
+                data["email_address"],
+                data["stack_text"],
+                data["case_text"],
+            )
+            await _merge_duplicate(conflict, deal_id, data)
+            continue
 
         repo.create_deal_new(
             deal_id,

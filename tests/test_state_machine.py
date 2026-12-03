@@ -456,6 +456,26 @@ def test_process_new_deal_channel_tag_failure_does_not_block_deal(repo, monkeypa
     assert deal.channel == Channel.TELEGRAM
 
 
+def test_process_new_deal_channel_tag_retried_after_amo_timeout(repo, monkeypatch):
+    """2026-11-19, сделка 40454929: тег не встал из-за одного таймаута amoCRM — кейс взяли, а
+    контакт партнёру не ушёл (FAILED_CHANNEL_UNKNOWN). Кратковременный сбой должен повторяться."""
+    _patch_first_contact_success(monkeypatch)
+    _make_new_deal(repo, 15)
+    calls = []
+
+    def flaky_set_channel_tag(deal_id, channel_value):
+        calls.append((deal_id, channel_value))
+        if len(calls) < 3:
+            raise TimeoutError("amo read timeout")
+
+    monkeypatch.setattr(state_machine.amo_actions, "set_channel_tag", flaky_set_channel_tag)
+
+    _process_new_deal(15)
+
+    assert calls == [(15, "telegram")] * 3
+    assert repo.get_deal(15).status == Status.AWAITING_REPLY_1
+
+
 def test_process_new_deal_prep_failure_marks_failed_without_sending(repo, monkeypatch):
     """P-016: сбой ДО отправки (чек-лист/шаблон) не должен оставлять сделку навсегда в NEW —
     сразу FAILED + задача Варваре, сообщение клиенту не отправляется вовсе."""
@@ -1114,3 +1134,53 @@ def test_unexpected_error_unlocks_and_alerts(repo, monkeypatch):
 
     assert repo.get_deal(83).in_progress is False
     assert alerts and alerts[0][0] == "83" and "ответ клиента" in alerts[0][1]
+
+
+def _due_reminder2_deal(repo, deal_id: int):
+    """Сделка ждёт ответа после напоминания №1, время закрывающего сообщения уже прошло."""
+    _make_new_deal(repo, deal_id)
+    repo.set_awaiting_first_sent(deal_id, "telegram", 555, "2026-01-01T00:00:00+00:00")
+    repo.advance_to_reminder2(deal_id, "2026-01-01T00:00:00+00:00")
+
+
+def _patch_scheduler_io(monkeypatch, move_to_blocked):
+    sent = []
+
+    async def fake_send(deal, text):
+        sent.append(text)
+
+    monkeypatch.setattr(state_machine, "_send_via_channel", fake_send)
+    monkeypatch.setattr(state_machine, "_deal_in_reminder_eligible_stage", lambda deal_id: True)
+    monkeypatch.setattr(state_machine.amo_actions, "move_to_blocked", move_to_blocked)
+    return sent
+
+
+def test_scheduler_closes_deal_even_if_move_to_blocked_fails(repo, monkeypatch):
+    """2026-11-26, сделка 40445463: закрывающее сообщение ушло, перевод в «Блок» упал по
+    таймауту amoCRM — сделка осталась ждущей и через час клиентка получила бы закрытие повторно."""
+    _due_reminder2_deal(repo, 21)
+
+    def failing_move(deal_id):
+        raise TimeoutError("amo read timeout")
+
+    sent = _patch_scheduler_io(monkeypatch, failing_move)
+
+    asyncio.run(state_machine.process_scheduler_tick())
+    asyncio.run(state_machine.process_scheduler_tick())
+
+    assert sent == [state_machine.templates.CLOSING_NO_REPLY]
+    deal = repo.get_deal(21)
+    assert deal.status == Status.CLOSED_NO_REPLY
+    assert deal.next_action_at is None
+
+
+def test_scheduler_closes_deal_and_moves_to_blocked(repo, monkeypatch):
+    _due_reminder2_deal(repo, 22)
+    moves = []
+    sent = _patch_scheduler_io(monkeypatch, lambda deal_id: moves.append(deal_id))
+
+    asyncio.run(state_machine.process_scheduler_tick())
+
+    assert sent == [state_machine.templates.CLOSING_NO_REPLY]
+    assert moves == [22]
+    assert repo.get_deal(22).status == Status.CLOSED_NO_REPLY

@@ -255,6 +255,21 @@ def full_spec_field_text(stack: str | None, case: str | None) -> str:
     return f"Сервисы: {stack or '—'}\nЗадача: {case or '—'}"
 
 
+def duplicate_note_for_kept(new_deal_id: int, stack: str | None, case: str | None) -> str:
+    """Примечание в старой (рабочей) сделке, когда клиент оставил повторную заявку в течение 24 ч."""
+    return (
+        f"Клиент оставил повторную заявку {new_deal_id} — она закрыта как дубль, бот повторно "
+        f"клиенту не писал. Описание из повторной заявки:\n{full_spec_field_text(stack, case)}"
+    )
+
+
+def duplicate_note_for_new(kept_deal_id: int) -> str:
+    return (
+        f"Дубль сделки {kept_deal_id}: клиент оставил повторную заявку в течение 24 часов. "
+        f"Работа и переписка ведутся в сделке {kept_deal_id}, бот клиенту повторно не писал."
+    )
+
+
 def task_text_superseded(new_deal_id: int) -> str:
     return TASK_TEXT_SUPERSEDED_TEMPLATE.format(new_deal_id=new_deal_id)
 

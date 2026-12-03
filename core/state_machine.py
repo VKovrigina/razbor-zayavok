@@ -5,6 +5,7 @@ import logging
 from datetime import timedelta
 
 from amo import actions as amo_actions
+from cases.amo_retry import amo_with_retries
 from classify import client as classify_client
 from classify import faq as faq_client
 from config import settings
@@ -209,7 +210,9 @@ async def _finish_first_contact(
     repo.set_awaiting_first_sent(deal_id, channel.value, peer_id, next_action_at)
 
     try:
-        await asyncio.to_thread(amo_actions.set_channel_tag, deal_id, channel.value)
+        # С повторами: add_lead_tag идемпотентен, а без тега процесс кейсов не сможет передать
+        # контакт партнёру (2026-11-19, сделка 40454929 — один таймаут amoCRM, тега нет).
+        await amo_with_retries(amo_actions.set_channel_tag, deal_id, channel.value)
     except Exception:
         logger.exception("Сделка %s: не удалось поставить тег канала (%s)", deal_id, channel.value)
 
@@ -439,7 +442,12 @@ async def process_scheduler_tick() -> None:
             else:  # AWAITING_REPLY_2
                 await _send_via_channel(deal, templates.CLOSING_NO_REPLY)
                 repo.log_event(deal_id, "out", deal.channel.value, templates.CLOSING_NO_REPLY)
-                await asyncio.to_thread(amo_actions.move_to_blocked, deal_id)
+                # Сообщение уже ушло — сбой amoCRM не должен откатывать сделку в ожидание, иначе
+                # через час клиент получит закрытие повторно (2026-11-26, сделка 40445463).
+                try:
+                    await amo_with_retries(amo_actions.move_to_blocked, deal_id)
+                except Exception:
+                    logger.exception("Сделка %s: не удалось перевести на этап 'Блок'", deal_id)
                 repo.close_no_reply(deal_id)
         except Exception:
             logger.exception("Сделка %s: ошибка при обработке due-строки шедулера", deal_id)

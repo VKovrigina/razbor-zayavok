@@ -224,6 +224,29 @@ def block_superseded(deal_id: int, new_deal_id: int) -> None:
     log_event(deal_id, "system", None, f"Заблокирована: заменена новой заявкой {new_deal_id}")
 
 
+def block_duplicate(deal_id: int, kept_deal_id: int) -> None:
+    """Повторная заявка клиента в течение 24 часов — дубль: работа продолжается в старой сделке
+    `kept_deal_id`, эту бот не ведёт (см. amo/poller.py: _merge_duplicate)."""
+    ts = now_iso()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE deals SET status = ?, next_action_at = NULL, in_progress = 0, updated_at = ? "
+            "WHERE deal_id = ?",
+            (Status.BLOCKED.value, ts, deal_id),
+        )
+    log_event(deal_id, "system", None, f"Заблокирована: дубль сделки {kept_deal_id}")
+
+
+def append_case_text(deal_id: int, addition: str) -> None:
+    with _connect() as conn:
+        row = conn.execute("SELECT case_text FROM deals WHERE deal_id = ?", (deal_id,)).fetchone()
+        current = (row[0] if row else None) or ""
+        conn.execute(
+            "UPDATE deals SET case_text = ?, updated_at = ? WHERE deal_id = ?",
+            (f"{current}\n\n{addition}".strip(), now_iso(), deal_id),
+        )
+
+
 def escalate(deal_id: int, status: Status) -> None:
     ts = now_iso()
     with _connect() as conn:

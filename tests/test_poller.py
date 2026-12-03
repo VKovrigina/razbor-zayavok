@@ -1,7 +1,15 @@
 import asyncio
 
 from amo import poller
+from datetime import datetime, timedelta, timezone
+
 from db.models import Status
+
+
+def _age_deal(repo, deal_id, hours):
+    ts = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with repo._connect() as conn:
+        conn.execute("UPDATE deals SET created_at = ? WHERE deal_id = ?", (ts, deal_id))
 
 
 def test_report_auth_error_once_sends_and_sets_flag(monkeypatch):
@@ -60,6 +68,7 @@ def test_poll_once_alerts_webhook_when_both_block_steps_fail(repo, monkeypatch):
     (замена новой) — в CRM не остаётся вообще никакого следа. Единственный оставшийся сигнал —
     вебхук."""
     repo.create_deal_new(100, 900, "Иван", "ivan_test", None, "amoCRM", "Старый кейс")
+    _age_deal(repo, 100, hours=48)  # старше окна объединения — работает замена новой
 
     monkeypatch.setattr(
         poller.amo_client, "get_leads_in_stage", lambda pipeline_id, status_id: [{"id": 200}]
@@ -106,6 +115,7 @@ def test_poll_once_alerts_webhook_when_both_block_steps_fail(repo, monkeypatch):
 
 def test_poll_once_does_not_alert_when_at_least_one_block_step_succeeds(repo, monkeypatch):
     repo.create_deal_new(101, 900, "Иван", "ivan_test", None, "amoCRM", "Старый кейс")
+    _age_deal(repo, 101, hours=48)
 
     monkeypatch.setattr(
         poller.amo_client, "get_leads_in_stage", lambda pipeline_id, status_id: [{"id": 201}]
@@ -145,3 +155,104 @@ def test_poll_once_does_not_alert_when_at_least_one_block_step_succeeds(repo, mo
     asyncio.run(poller.poll_once())
 
     assert sent == []  # хотя бы один шаг прошёл — след в CRM остался, алерт не нужен
+
+
+# --- Повторная заявка в течение 24 часов: объединяем со старой, клиенту не пишем (2026-12-03) ---
+
+def _setup_duplicate(repo, monkeypatch, old_status=Status.AWAITING_REPLY_1, old_age_hours=2,
+                     new_case="Новый кейс", fail_amo=False):
+    repo.create_deal_new(300, 900, "Саймон", "marcus3214", None, "Битрикс", "Старый кейс")
+    if old_status in (Status.AWAITING_REPLY_1, Status.AWAITING_REPLY_2, Status.CLOSED_NO_REPLY):
+        repo.set_awaiting_first_sent(300, "telegram", 555, "2026-12-04T11:00:00+00:00")
+    if old_status == Status.CLOSED_NO_REPLY:
+        repo.close_no_reply(300)
+    _age_deal(repo, 300, hours=old_age_hours)
+
+    monkeypatch.setattr(
+        poller.amo_client, "get_leads_in_stage", lambda pipeline_id, status_id: [{"id": 301}]
+    )
+    monkeypatch.setattr(poller, "extract_lead_data", lambda lead: {
+        "contact_id": 900, "contact_name": "Саймон", "telegram_username": "marcus3214",
+        "email_address": None, "stack_text": "Битрикс, GPT", "case_text": new_case,
+    })
+    calls = {"blocked": [], "notes": [], "tasks": [], "processed": []}
+
+    def maybe_fail():
+        if fail_amo:
+            raise RuntimeError("amoCRM API down")
+
+    def fake_block(deal_id):
+        maybe_fail()
+        calls["blocked"].append(deal_id)
+
+    def fake_note(deal_id, text):
+        maybe_fail()
+        calls["notes"].append((deal_id, text))
+
+    monkeypatch.setattr(poller, "move_to_blocked", fake_block)
+    monkeypatch.setattr(poller, "add_note", fake_note)
+    monkeypatch.setattr(poller, "create_manager_task", lambda deal_id, text: calls["tasks"].append(deal_id))
+
+    async def fake_process_new_deal(deal_id):
+        calls["processed"].append(deal_id)
+
+    monkeypatch.setattr(poller.state_machine, "process_new_deal", fake_process_new_deal)
+    monkeypatch.setattr(poller.report_webhook, "send_error_notification", lambda marker, message: None)
+    return calls
+
+
+def test_duplicate_within_24h_merged_into_old_without_new_message(repo, monkeypatch):
+    calls = _setup_duplicate(repo, monkeypatch)
+    old_next_action = repo.get_deal(300).next_action_at
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["processed"] == []  # клиенту повторно не пишем
+    old = repo.get_deal(300)
+    assert old.status == Status.AWAITING_REPLY_1  # старая сделка продолжается как была
+    assert old.next_action_at == old_next_action
+    assert "Новый кейс" in old.case_text and "Старый кейс" in old.case_text
+    new = repo.get_deal(301)
+    assert new.status == Status.BLOCKED
+    assert calls["blocked"] == [301]  # в «Блок» уходит новая, не старая
+    noted = dict(calls["notes"])
+    assert "Новый кейс" in noted[300] and "301" in noted[300]
+    assert "300" in noted[301]
+
+
+def test_duplicate_with_same_description_does_not_change_case_text(repo, monkeypatch):
+    _setup_duplicate(repo, monkeypatch, new_case="Старый кейс")
+
+    asyncio.run(poller.poll_once())
+
+    assert repo.get_deal(300).case_text == "Старый кейс"
+    assert repo.get_deal(301).status == Status.BLOCKED
+
+
+def test_duplicate_after_24h_replaces_old_as_before(repo, monkeypatch):
+    calls = _setup_duplicate(repo, monkeypatch, old_age_hours=25)
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["processed"] == [301]
+    assert repo.get_deal(300).status == Status.BLOCKED
+    assert calls["blocked"] == [300]
+
+
+def test_new_request_after_closed_deal_replaces_old_as_before(repo, monkeypatch):
+    """Старая сделка уже закрыта (бот её не ведёт) — объединять не с чем, работаем с новой."""
+    calls = _setup_duplicate(repo, monkeypatch, old_status=Status.CLOSED_NO_REPLY)
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["processed"] == [301]
+
+
+def test_duplicate_merge_survives_amo_failures(repo, monkeypatch):
+    calls = _setup_duplicate(repo, monkeypatch, fail_amo=True)
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["processed"] == []
+    assert repo.get_deal(301).status == Status.BLOCKED
+    assert repo.get_deal(300).status == Status.AWAITING_REPLY_1
