@@ -49,6 +49,7 @@
 | `main.py` | Точка входа, запуск asyncio-задач |
 | `main_cases.py` | Точка входа сценария "Выдача кейсов партнёрам" — отдельный процесс (реализован 2026-07-31, P-058..P-061) |
 | `cases/` | Модуль сценария "Выдача кейсов партнёрам": своя БД (`app_cases.db`), aiogram-бот, AmoCRM-поллер триггера, вторая telethon-сессия, передача контакта |
+| `partners/` | Сценарий «Партнеры - интеграторы» — запускается из `main.py` (`loops.setup()` + `loops.all_loops()`) на его Telegram-сессии: своя БД (`app_partners.db`), `flow.py` (первое касание, ответ, напоминания, «На проверке»), `inbound.py` (Telegram и общий почтовый ящик), `classify.py` (Claude: согласие/отказ/другое); презентации — `assets/partner_program/` |
 | `config.py` | Settings из `.env`, валидация обязательных переменных (`validate()` для `main.py`, `validate_cases()` для `main_cases.py`) |
 | `core/` | Бизнес-логика: state machine, шедулер напоминаний, тексты, время |
 | `classify/` | Классификация ответа клиента через Claude + rule-based fallback |

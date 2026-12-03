@@ -4,8 +4,11 @@ import imaplib
 import logging
 import smtplib
 import time
+from email.mime.application import MIMEApplication
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
+from pathlib import Path
 
 from config import settings
 
@@ -21,8 +24,17 @@ _SENT_FOLDER = "Sent"
 _MAIL_TIMEOUT_SECONDS = 30
 
 
-def send_email_sync(to_address: str, subject: str, body: str) -> None:
-    msg = MIMEText(body, "plain", "utf-8")
+def send_email_sync(to_address: str, subject: str, body: str, attachment: Path | None = None) -> None:
+    """attachment — файл во вложении (сценарий «Партнеры - интеграторы»: презентация). Без него
+    письмо собирается как раньше — простой текст."""
+    if attachment is None:
+        msg = MIMEText(body, "plain", "utf-8")
+    else:
+        msg = MIMEMultipart()
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        part = MIMEApplication(Path(attachment).read_bytes(), _subtype="pdf")
+        part.add_header("Content-Disposition", "attachment", filename=("utf-8", "", Path(attachment).name))
+        msg.attach(part)
     msg["Subject"] = subject
     msg["From"] = settings.email_from_address
     msg["To"] = to_address
@@ -37,7 +49,7 @@ def send_email_sync(to_address: str, subject: str, body: str) -> None:
     _save_to_sent(msg)
 
 
-def _save_to_sent(msg: MIMEText) -> None:
+def _save_to_sent(msg) -> None:
     """Прямая отправка через SMTP не появляется в 'Отправленные' сама по себе — в отличие от
     веб-интерфейса Яндекса, который сам сохраняет туда копию, smtplib этого не делает. Дублируем
     письмо через IMAP APPEND, чтобы переписка бота была видна в обычном почтовом клиенте. Сбой

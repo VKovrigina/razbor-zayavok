@@ -204,7 +204,7 @@ def mailbox(monkeypatch, repo):
 
 
 def _run(monkeypatch, items):
-    monkeypatch.setattr(poller, "_fetch_unseen_sync", lambda: items)
+    monkeypatch.setattr(poller, "_fetch_unseen_sync", lambda skip=None: items)
     asyncio.run(poller.poll_once())
 
 
@@ -227,13 +227,25 @@ def test_broken_email_alerts_and_does_not_block_next(monkeypatch, mailbox):
     assert len(mailbox["alerts"]) == 1
 
 
-def test_non_client_and_auto_reply_marked_seen_without_handling(monkeypatch, mailbox):
+def test_non_client_left_unseen_auto_reply_marked_seen(monkeypatch, mailbox):
+    """Письмо незнакомого отправителя не трогаем (2026-12-03): его может ждать процесс партнёров
+    (сценарий партнёров в том же main.py читает ящик со своим списком) или Варвара — раньше main.py помечал его прочитанным."""
     _run(monkeypatch, [
         (b"1", _raw("stranger@example.com", "Привет")),
         (b"2", _raw("client@example.com", "Я в отпуске", subject="Автоответ: заявка")),
     ])
     assert mailbox["handled"] == []
-    assert set(mailbox["seen"]) == {b"1", b"2"}
+    assert mailbox["seen"] == [b"2"]
+
+
+def test_fetch_skips_already_seen_in_this_run(monkeypatch):
+    """Письмо незнакомого отправителя остаётся непрочитанным — не скачиваем его заново каждую минуту."""
+    fake = _FakeImap({b"7": _raw("a@example.com", "Да"), b"8": _raw("b@example.com", "Нет")})
+    monkeypatch.setattr(poller.imaplib, "IMAP4_SSL", lambda *a, **k: fake)
+    monkeypatch.setattr(poller, "_processed_uids", {b"7"})
+    items = poller._fetch_unseen_sync()
+    assert [uid for uid, _ in items] == [b"8"]
+    assert ("FETCH", b"7", "(BODY.PEEK[])") not in fake.commands
 
 
 def test_failed_mark_seen_not_reprocessed_in_same_run(monkeypatch, mailbox):
@@ -245,3 +257,13 @@ def test_failed_mark_seen_not_reprocessed_in_same_run(monkeypatch, mailbox):
     _run(monkeypatch, items)
     _run(monkeypatch, items)
     assert mailbox["handled"] == [(501, "Да")]
+
+
+def test_fetch_uses_given_skip_set_instead_of_own(monkeypatch):
+    """Сценарий партнёров в том же процессе ведёт свой список: письмо, которое клиентский опрос
+    пропустил как чужое, партнёрский опрос всё равно должен скачать."""
+    fake = _FakeImap({b"7": _raw("a@example.com", "Да"), b"8": _raw("b@example.com", "Нет")})
+    monkeypatch.setattr(poller.imaplib, "IMAP4_SSL", lambda *a, **k: fake)
+    monkeypatch.setattr(poller, "_processed_uids", {b"7"})
+    items = poller._fetch_unseen_sync(skip={b"8"})
+    assert [uid for uid, _ in items] == [b"7"]

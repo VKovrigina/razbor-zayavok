@@ -12,6 +12,7 @@ from core import state_machine
 from core.scheduler import scheduler_loop
 from db.repository import init_db, list_new_deals, release_all_locks
 from email_channel.poller import poll_loop as email_poll_loop
+from partners import loops as partners_loops
 from reporting import crash as report_crash
 from reporting import watchdog
 from reporting.reporter import report_loop
@@ -86,6 +87,12 @@ async def main() -> None:
         logger.warning(
             "EMAIL_IMAP_HOST не задан — email-fallback отключён (входящие письма не обрабатываются)"
         )
+    # Сценарий «Партнеры - интеграторы» (воронка 10805174) — на той же Telegram-сессии: вторая сессия
+    # аккаунта не авторизовалась (2026-12-03), а одну сессию из двух процессов открывать нельзя.
+    if partners_loops.setup():
+        tasks.extend(asyncio.create_task(coro) for coro in partners_loops.all_loops())
+        watched_loops.update({name: watchdog.LOOP_SILENCE_LIMIT_SECONDS for name in partners_loops.LOOP_NAMES})
+        logger.info("Сценарий «Партнеры - интеграторы» запущен")
     if settings.report_webhook_url:
         tasks.append(asyncio.create_task(report_loop(), name="report_loop"))
     else:

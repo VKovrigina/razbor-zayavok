@@ -68,6 +68,22 @@ class Settings:
     # не в General.
     telegram_cases_topic_id: int | None = _int("TELEGRAM_CASES_TOPIC_ID")
 
+    # Сценарий «Партнеры - интеграторы» — работает внутри main.py на его Telegram-сессии, своя БД.
+    # Номера этапов/полей — воронка 10805174 (прочитаны из amoCRM 2026-12-03).
+    db_partners_path: str = os.environ.get("DB_PARTNERS_PATH", "data/app_partners.db")
+    partners_pipeline_id: int = _int("PARTNERS_PIPELINE_ID", 10805174)
+    partners_stage_new_id: int = _int("PARTNERS_STAGE_NEW_ID", 85063946)  # Первичный контакт
+    partners_stage_written_id: int = _int("PARTNERS_STAGE_WRITTEN_ID", 85063950)  # Написано в тг
+    partners_stage_second_touch_id: int = _int("PARTNERS_STAGE_SECOND_TOUCH_ID", 85063954)
+    partners_stage_check_agent_id: int = _int("PARTNERS_STAGE_CHECK_AGENT_ID", 90530730)
+    partners_stage_attestation_id: int = _int("PARTNERS_STAGE_ATTESTATION_ID", 85064218)
+    partners_stage_on_review_id: int = _int("PARTNERS_STAGE_ON_REVIEW_ID", 90529610)
+    partners_stage_blocked_id: int = _int("PARTNERS_STAGE_BLOCKED_ID", 85064226)
+    partners_field_id_telegram: int = _int("PARTNERS_FIELD_ID_TELEGRAM", 949077)  # поле контакта
+    partners_email_subject: str = os.environ.get(
+        "PARTNERS_EMAIL_SUBJECT", "Партнёрская программа Альбато"
+    )
+
     # Anthropic
     anthropic_api_key: str = os.environ.get("ANTHROPIC_API_KEY", "")
     anthropic_model: str = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
@@ -149,6 +165,19 @@ class Settings:
         compare=False,
     )
 
+    # Обязательные для сценария партнёров в main.py — номера этапов имеют значения по умолчанию
+    _required_partners: tuple = field(
+        default=(
+            "amocrm_base_url",
+            "amocrm_varvara_user_id",
+            "telegram_api_id",
+            "telegram_api_hash",
+            "telegram_phone",
+        ),
+        repr=False,
+        compare=False,
+    )
+
     def validate(self) -> None:
         # ANTHROPIC_API_KEY намеренно не в _required: без него classify.client переключается
         # на классификацию по правилам (classify/rule_based.py) — грубее, но работоспособно.
@@ -168,6 +197,14 @@ class Settings:
                 "Не заполнены обязательные переменные окружения для main_cases.py: "
                 + ", ".join(m.upper() for m in missing)
                 + ". Смотрите .env.example."
+            )
+
+    def validate_partners(self) -> None:
+        missing = [name for name in self._required_partners if not getattr(self, name)]
+        if missing:
+            raise RuntimeError(
+                "Не заполнены обязательные переменные окружения для сценария партнёров: "
+                + ", ".join(m.upper() for m in missing)
             )
 
 

@@ -122,16 +122,21 @@ def _imap():
     return imap
 
 
-def _fetch_unseen_sync() -> list[tuple[bytes, bytes]]:
+def _fetch_unseen_sync(skip: set[bytes] | None = None) -> list[tuple[bytes, bytes]]:
     """(uid, сырое письмо) непрочитанных писем — БЕЗ пометки прочитанными (BODY.PEEK[]): помечаем
     только после обработки (_mark_seen_sync), иначе сбой посреди пачки или перезапуск терял письма
-    (пункт 7 аудита 2026-10-28)."""
+    (пункт 7 аудита 2026-10-28). skip — uid, уже разобранные этим опросом; по умолчанию список
+    клиентского опроса, у сценария партнёров (тот же процесс) — свой (partners/inbound.py)."""
+    if skip is None:
+        skip = _processed_uids
     results: list[tuple[bytes, bytes]] = []
     with _imap() as imap:
         status, data = imap.uid("SEARCH", None, "UNSEEN")
         if status != "OK" or not data or not data[0]:
             return results
         for uid in data[0].split():
+            if uid in skip:
+                continue  # уже разобрано в этом запуске (в т.ч. чужое письмо, оставленное непрочитанным)
             status, msg_data = imap.uid("FETCH", uid, "(BODY.PEEK[])")
             if status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
                 continue
@@ -196,6 +201,11 @@ async def poll_once() -> None:
             continue
 
         deal = repo.get_deal_by_email(parsed[0]) if parsed else None
+        if parsed and deal is None:
+            # Не клиент этого сценария — письмо не трогаем: его ждёт сценарий партнёров (свой опрос
+            # того же ящика, partners/inbound.py) или Варвара. Запоминаем uid, чтобы не скачивать его заново каждую минуту.
+            _processed_uids.add(uid)
+            continue
         if deal is not None:
             from_address, body = parsed
             try:
