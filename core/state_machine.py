@@ -286,6 +286,40 @@ async def recover_new_deals(stuck: list[Deal] | None = None) -> None:
             logger.exception("Сделка %s: не удалось восстановить сделку из NEW", deal_id)
 
 
+def list_missing_tariff_warnings() -> list[Deal]:
+    """Снимок для recover_missing_tariff_warnings — берётся в main.py ДО запуска опроса amoCRM."""
+    return repo.list_deals_missing_tariff_warning(
+        templates.MESSAGING_TARIFF_CLOSING_NOTE, templates.MESSAGING_TARIFF_WARNING
+    )
+
+
+async def recover_missing_tariff_warnings(snapshot: list[Deal] | None = None) -> None:
+    """При старте main.py: первое сообщение обещало «отдельным сообщением пришлю информацию про
+    тариф», но процесс оборвался до второго сообщения (2026-12-17, сделка 40589137 — перезапуск
+    через 17 с после первого сообщения, клиент согласился, не зная про тариф). Досылаем, только
+    пока клиент не ответил и сделка ждёт ответа на первое сообщение (AWAITING_REPLY_1).
+
+    `snapshot` — сделки на момент старта (до опроса amoCRM): свежие сделки этого запуска ведёт
+    _finish_first_contact, их здесь трогать нельзя — иначе двойное предупреждение."""
+    for stale in (list_missing_tariff_warnings() if snapshot is None else snapshot):
+        deal_id = stale.deal_id
+        if not repo.try_lock(deal_id):
+            continue
+        try:
+            # Перепроверка после лока: за это время мог прийти ответ клиента.
+            still_missing = {d.deal_id for d in list_missing_tariff_warnings()}
+            if deal_id not in still_missing:
+                continue
+            deal = repo.get_deal(deal_id)
+            logger.warning("Сделка %s: досылаю обещанное сообщение о тарифе после перезапуска", deal_id)
+            await _send_via_channel(deal, templates.MESSAGING_TARIFF_WARNING)
+            repo.log_event(deal_id, "out", deal.channel.value, templates.MESSAGING_TARIFF_WARNING)
+        except Exception:
+            logger.exception("Сделка %s: не удалось дослать сообщение о тарифе", deal_id)
+        finally:
+            repo.unlock(deal_id)
+
+
 def _deal_in_reminder_eligible_stage(deal_id: int) -> bool:
     status_id = amo_actions.get_lead_status_id(deal_id)
     return status_id in _REMINDER_ELIGIBLE_STAGE_IDS
@@ -850,7 +884,9 @@ async def _handle_locked_reply(deal_id: int, deal: Deal, text: str, channel: Cha
             logger.exception("Сделка %s: не удалось добавить примечание с ТЗ", deal_id)
         try:
             field_text = templates.full_spec_field_text(deal.stack_text, case_with_addition)
-            await asyncio.to_thread(amo_actions.set_full_spec_field, deal_id, field_text)
+            # С повторами: без поля бот кейсов не опубликует кейс (2026-12-17, сделка 40589137 —
+            # один таймаут amoCRM, поле пустое, кейс висел до ручного заполнения).
+            await amo_with_retries(amo_actions.set_full_spec_field, deal_id, field_text)
         except Exception:
             logger.exception("Сделка %s: не удалось записать текст ТЗ в поле 'Полное ТЗ'", deal_id)
 

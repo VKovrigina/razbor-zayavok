@@ -58,7 +58,7 @@ async def main() -> None:
     report_crash.report_previous_crash_if_any()
     report_crash.mark_running()
 
-    await telegram_start()
+    await watchdog.start_or_die("main.py", telegram_start())
     register_handlers()
     logger.info("Telegram-клиент запущен (аккаунт %s)", settings.telegram_phone)
 
@@ -68,8 +68,16 @@ async def main() -> None:
     stuck_new_deals = list_new_deals()
     if stuck_new_deals:
         logger.warning("Сделки в NEW от прошлого запуска: %s", [d.deal_id for d in stuck_new_deals])
+    # Обещанное сообщение о тарифе не ушло из-за обрыва прошлого запуска (2026-12-17, 40589137) —
+    # снимок тоже ДО опроса amoCRM, чтобы не задеть сделки, которые ведёт текущий запуск.
+    missing_tariff = state_machine.list_missing_tariff_warnings()
+    if missing_tariff:
+        logger.warning("Сделки без обещанного сообщения о тарифе: %s", [d.deal_id for d in missing_tariff])
     tasks = [
         asyncio.create_task(state_machine.recover_new_deals(stuck_new_deals), name="recover_new_deals"),
+        asyncio.create_task(
+            state_machine.recover_missing_tariff_warnings(missing_tariff), name="recover_tariff_warnings"
+        ),
         asyncio.create_task(amo_poll_loop(), name="amo_poll_loop"),
         asyncio.create_task(scheduler_loop(), name="scheduler_loop"),
         # P-069: сообщения клиентов, пропущенные за простой/обрыв связи (первая проверка — сразу)

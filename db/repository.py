@@ -237,6 +237,19 @@ def block_duplicate(deal_id: int, kept_deal_id: int) -> None:
     log_event(deal_id, "system", None, f"Заблокирована: дубль сделки {kept_deal_id}")
 
 
+def block_partner_tagged(deal_id: int, tags: list[str]) -> None:
+    """Сделка пришла с тегом партнёра — её разбирает Варвара, бот клиенту не пишет и сделку не
+    ведёт (см. amo/poller.py: _handle_partner_tagged)."""
+    ts = now_iso()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE deals SET status = ?, next_action_at = NULL, in_progress = 0, updated_at = ? "
+            "WHERE deal_id = ?",
+            (Status.BLOCKED.value, ts, deal_id),
+        )
+    log_event(deal_id, "system", None, f"Пришла с тегом партнёра: {', '.join(tags)} — клиенту не пишем")
+
+
 def append_case_text(deal_id: int, addition: str) -> None:
     with _connect() as conn:
         row = conn.execute("SELECT case_text FROM deals WHERE deal_id = ?", (deal_id,)).fetchone()
@@ -537,6 +550,27 @@ def get_last_event_ts(deal_id: int) -> str | None:
 def list_new_deals() -> list[Deal]:
     with _connect() as conn:
         rows = conn.execute("SELECT * FROM deals WHERE status = ?", (Status.NEW.value,)).fetchall()
+        return [Deal.from_row(r) for r in rows]
+
+
+def list_deals_missing_tariff_warning(promise_text: str, warning_text: str) -> list[Deal]:
+    """Сделки, которым первым сообщением обещано отдельное сообщение о тарифе (`promise_text`),
+    но оно (`warning_text`) не ушло, а клиент ещё не ответил — процесс оборвался между двумя
+    сообщениями (2026-12-17, сделка 40589137)."""
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT d.* FROM deals d
+            WHERE d.status = ?
+              AND EXISTS (SELECT 1 FROM events_log e WHERE e.deal_id = d.deal_id
+                          AND e.direction = 'out' AND instr(e.text, ?) > 0)
+              AND NOT EXISTS (SELECT 1 FROM events_log e WHERE e.deal_id = d.deal_id
+                              AND e.direction = 'out' AND e.text = ?)
+              AND NOT EXISTS (SELECT 1 FROM events_log e WHERE e.deal_id = d.deal_id
+                              AND e.direction = 'in')
+            """,
+            (Status.AWAITING_REPLY_1.value, promise_text, warning_text),
+        ).fetchall()
         return [Deal.from_row(r) for r in rows]
 
 

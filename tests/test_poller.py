@@ -256,3 +256,94 @@ def test_duplicate_merge_survives_amo_failures(repo, monkeypatch):
     assert calls["processed"] == []
     assert repo.get_deal(301).status == Status.BLOCKED
     assert repo.get_deal(300).status == Status.AWAITING_REPLY_1
+
+
+# --- Сделка пришла с тегом партнёра: клиенту не пишем, задача Варваре + «Ручная проверка» (2026-12-14) ---
+
+def _setup_partner_tag(repo, monkeypatch, tags, fail_amo=False):
+    lead = {"id": 401, "_embedded": {"tags": [{"id": i, "name": n} for i, n in enumerate(tags)]}}
+    monkeypatch.setattr(poller.amo_client, "get_leads_in_stage", lambda pipeline_id, status_id: [lead])
+    monkeypatch.setattr(poller, "extract_lead_data", lambda lead: {
+        "contact_id": 900, "contact_name": "Саймон", "telegram_username": "marcus3214",
+        "email_address": None, "stack_text": "Битрикс", "case_text": "Кейс",
+    })
+    calls = {"manual": [], "tasks": [], "blocked": [], "processed": []}
+
+    def maybe_fail():
+        if fail_amo:
+            raise RuntimeError("amoCRM API down")
+
+    def fake_manual(deal_id):
+        maybe_fail()
+        calls["manual"].append(deal_id)
+
+    def fake_task(deal_id, text):
+        maybe_fail()
+        calls["tasks"].append((deal_id, text))
+
+    async def fake_process_new_deal(deal_id):
+        calls["processed"].append(deal_id)
+
+    monkeypatch.setattr(poller, "move_to_manual_review", fake_manual)
+    monkeypatch.setattr(poller, "create_manager_task", fake_task)
+    monkeypatch.setattr(poller, "move_to_blocked", lambda deal_id: calls["blocked"].append(deal_id))
+    monkeypatch.setattr(poller, "add_note", lambda deal_id, text: None)
+    monkeypatch.setattr(poller.state_machine, "process_new_deal", fake_process_new_deal)
+    monkeypatch.setattr(poller.report_webhook, "send_error_notification", lambda marker, message: None)
+    monkeypatch.setattr(poller.asyncio, "sleep", _no_sleep)
+    return calls
+
+
+async def _no_sleep(*args, **kwargs):
+    return None
+
+
+def test_partner_tag_lead_goes_to_manual_review_with_task_and_no_message(repo, monkeypatch):
+    calls = _setup_partner_tag(repo, monkeypatch, ["Интегратор Плюс"])
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["processed"] == []  # клиенту не пишем
+    assert calls["manual"] == [401]
+    assert calls["tasks"] == [(401, "Партнёр: Интегратор Плюс. Повесить сделку на партнёра.")]
+    assert repo.get_deal(401).status == Status.BLOCKED  # бот сделку больше не ведёт
+
+
+def test_partner_tag_lead_with_several_tags_lists_all(repo, monkeypatch):
+    calls = _setup_partner_tag(repo, monkeypatch, ["Альфа", "Бета"])
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["tasks"] == [(401, "Партнёр: Альфа, Бета. Повесить сделку на партнёра.")]
+
+
+def test_lead_without_tags_processed_as_before(repo, monkeypatch):
+    calls = _setup_partner_tag(repo, monkeypatch, [])
+
+    asyncio.run(poller.poll_once())
+
+    assert calls["processed"] == [401]
+    assert calls["manual"] == [] and calls["tasks"] == []
+
+
+def test_partner_tag_lead_does_not_touch_clients_other_deal(repo, monkeypatch):
+    """У клиента уже идёт диалог в другой сделке — сделка с тегом партнёра её не блокирует и не
+    объединяется с ней: её разбирает Варвара."""
+    repo.create_deal_new(300, 900, "Саймон", "marcus3214", None, "Битрикс", "Старый кейс")
+    repo.set_awaiting_first_sent(300, "telegram", 555, "2026-12-04T11:00:00+00:00")
+    calls = _setup_partner_tag(repo, monkeypatch, ["Альфа"])
+
+    asyncio.run(poller.poll_once())
+
+    assert repo.get_deal(300).status == Status.AWAITING_REPLY_1
+    assert calls["blocked"] == []
+    assert repo.get_deal(401).status == Status.BLOCKED
+
+
+def test_partner_tag_lead_survives_amo_failures(repo, monkeypatch):
+    calls = _setup_partner_tag(repo, monkeypatch, ["Альфа"], fail_amo=True)
+
+    asyncio.run(poller.poll_once())  # не падает
+
+    assert calls["processed"] == []
+    assert repo.get_deal(401).status == Status.BLOCKED

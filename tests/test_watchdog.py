@@ -99,3 +99,38 @@ def test_alert_failure_does_not_prevent_exit(fast_watchdog, monkeypatch):
     monkeypatch.setattr(watchdog.webhook, "send_error_notification", broken_webhook)
     with pytest.raises(_Exited):
         asyncio.run(watchdog.watchdog_loop("main.py", {}, _Client(fail=True)))
+
+
+# --- Таймаут подключения к Telegram при старте (2026-12-16: main.py висел на старте 4 часа) ---
+
+def test_start_or_die_exits_when_start_hangs(fast_watchdog, monkeypatch):
+    monkeypatch.setattr(watchdog, "STARTUP_TIMEOUT_SECONDS", 0.05)
+
+    async def hang():
+        await asyncio.sleep(10)
+
+    with pytest.raises(_Exited):
+        asyncio.run(watchdog.start_or_die("main.py", hang()))
+    assert len(fast_watchdog) == 1  # алерт перед перезапуском
+
+
+def test_start_or_die_returns_when_start_succeeds(fast_watchdog, monkeypatch):
+    monkeypatch.setattr(watchdog, "STARTUP_TIMEOUT_SECONDS", 1)
+
+    async def ok():
+        return "connected"
+
+    assert asyncio.run(watchdog.start_or_die("main.py", ok())) == "connected"
+    assert fast_watchdog == []
+
+
+def test_start_or_die_passes_other_errors_through(fast_watchdog, monkeypatch):
+    """Ошибка входа (например, сессия не авторизована) — не таймаут: падаем как раньше, с
+    исходной ошибкой в логе."""
+    monkeypatch.setattr(watchdog, "STARTUP_TIMEOUT_SECONDS", 1)
+
+    async def broken():
+        raise RuntimeError("auth failed")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(watchdog.start_or_die("main.py", broken()))

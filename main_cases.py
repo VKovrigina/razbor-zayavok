@@ -48,7 +48,7 @@ async def main() -> None:
     cases_crash.report_previous_crash_if_any()
     cases_crash.mark_running()
 
-    await group_creator.start()
+    await watchdog.start_or_die("main_cases.py", group_creator.start())
     logger.info("Вторая telethon-сессия запущена (аккаунт %s)", settings.telegram_phone)
 
     tasks = [

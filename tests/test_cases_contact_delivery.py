@@ -301,3 +301,32 @@ def test_deliver_contact_get_lead_failure_alerts_with_partner_nick(cases_repo, m
     assert len(attempts) == 3
     assert cases_repo.get_case(1).status == CaseStatus.FAILED_CONTACT_SEND
     assert len(alerts) == 1 and "@ivan_partner" in alerts[0]
+
+
+# --- Ника клиента нет (клиента нашли по номеру, 2026-12-16): чат создаётся, партнёр получает
+# ссылку, клиенту не пишем — ссылка уходит в лог и алерт, Варвара пересылает сама ---
+
+def test_tg_branch_without_client_nick_still_creates_chat_and_notifies_partner(cases_repo, monkeypatch, caplog):
+    cases_repo.insert_posted(1, 100)
+    monkeypatch.setattr(contact_delivery.amo_client, "get_lead", lambda deal_id, with_contacts=False: _lead_with_tag("ТГ"))
+    _patch_extract_lead_data(monkeypatch, telegram_username=None)
+    monkeypatch.setattr(contact_delivery.group_creator, "create_group_with_invite", _fake_create_group("https://t.me/+chat"))
+    alerts = []
+    monkeypatch.setattr(contact_delivery.report_webhook, "send_error_notification",
+                        lambda marker, message: alerts.append(message))
+    sent = []
+
+    async def fake_send_dm(target, text):
+        if target is None:
+            raise ValueError("no target")
+        sent.append((target, text))
+
+    monkeypatch.setattr(contact_delivery.group_creator, "send_dm", fake_send_dm)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(contact_delivery.deliver_contact(1, 100, 555))
+
+    assert cases_repo.get_case(1).status == CaseStatus.GROUP_CREATED
+    assert [t for t, _ in sent] == [555]  # только партнёру
+    assert any("https://t.me/+chat" in a for a in alerts)
+    assert "https://t.me/+chat" in caplog.text

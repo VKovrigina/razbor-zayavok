@@ -6,7 +6,13 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from amo.actions import add_note, create_manager_task, extract_lead_data, move_to_blocked
+from amo.actions import (
+    add_note,
+    create_manager_task,
+    extract_lead_data,
+    move_to_blocked,
+    move_to_manual_review,
+)
 from amo.client import amo_client
 from config import settings
 from core import state_machine, templates
@@ -64,6 +70,29 @@ async def _merge_duplicate(old: Deal, deal_id: int, data: dict) -> None:
             logger.exception("Сделка %s: не удалось %s (дубль сделки %s)", deal_id, what, old.deal_id)
 
 
+def _lead_tags(lead: dict) -> list[str]:
+    tags = (lead.get("_embedded") or {}).get("tags") or []
+    return [t["name"] for t in tags if t.get("name")]
+
+
+async def _handle_partner_tagged(deal_id: int, tags: list[str]) -> None:
+    """Сделка пришла сразу с тегом — это название партнёра, на которого её потом повесят (решено
+    2026-12-14). Клиенту не пишем; задача Варваре и этап «Ручная проверка». Сделку с тегом не
+    сверяем с другими сделками клиента (дубль/замена) — её целиком разбирает Варвара. Шаги
+    amoCRM best-effort: клиенту в любом случае ничего не отправляется."""
+    logger.info("Сделка %s: пришла с тегом партнёра %s — клиенту не пишем", deal_id, tags)
+    repo.block_partner_tagged(deal_id, tags)
+    steps = (
+        (create_manager_task, (deal_id, templates.task_text_partner_tag(tags)), "поставить задачу Варваре"),
+        (move_to_manual_review, (deal_id,), "перевести на этап 'Ручная проверка'"),
+    )
+    for func, args, what in steps:
+        try:
+            await amo_with_retries(func, *args)
+        except Exception:
+            logger.exception("Сделка %s (тег партнёра): не удалось %s", deal_id, what)
+
+
 async def poll_once() -> None:
     leads = await asyncio.to_thread(
         amo_client.get_leads_in_stage,
@@ -80,6 +109,20 @@ async def poll_once() -> None:
             data = await asyncio.to_thread(extract_lead_data, lead)
         except Exception:
             logger.exception("Не удалось прочитать поля сделки %s", deal_id)
+            continue
+
+        partner_tags = _lead_tags(lead)
+        if partner_tags:
+            repo.create_deal_new(
+                deal_id,
+                data["contact_id"],
+                data["contact_name"],
+                data["telegram_username"],
+                data["email_address"],
+                data["stack_text"],
+                data["case_text"],
+            )
+            await _handle_partner_tagged(deal_id, partner_tags)
             continue
 
         conflict = repo.find_conflicting_active_deal(

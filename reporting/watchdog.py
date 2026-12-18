@@ -55,6 +55,22 @@ async def _die(process_name: str, reason: str) -> None:
     _exit(1)
 
 
+# Подключение к Telegram при старте: сторож запускается только ПОСЛЕ него, поэтому зависший старт
+# (сервер раз за разом рвёт соединение, Telethon переподключается бесконечно) он не видит —
+# 16.12 main.py и main_cases.py так простояли 4 часа, помог перезапуск. Не подключились за это
+# время — завершаем процесс, launchd поднимает его заново со свежим соединением.
+STARTUP_TIMEOUT_SECONDS = 120
+
+
+async def start_or_die(process_name: str, start_coro):
+    try:
+        return await asyncio.wait_for(start_coro, timeout=STARTUP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        await _die(
+            process_name, f"Telegram не подключился за {STARTUP_TIMEOUT_SECONDS} с при старте"
+        )
+
+
 async def watchdog_loop(process_name: str, limits: dict[str, float], telegram_client) -> None:
     """Раз в минуту: (1) цикл из `limits` молчит дольше своего лимита — значит завис;
     (2) лёгкий запрос get_me к Telegram — "зомби"-соединение выглядит подключённым, но не отвечает,

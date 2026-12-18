@@ -81,7 +81,15 @@ async def _deliver_via_telegram(task_id: int, deal_id: int, lead: dict, partner_
         )
         for warning in warnings:
             await _alert(deal_id, f"Чат по кейсу создан (task_id={task_id}), но: {warning}")
-        await group_creator.send_dm(data["telegram_username"], templates.client_invite_message(link))
+        if data["telegram_username"]:
+            await group_creator.send_dm(data["telegram_username"], templates.client_invite_message(link))
+        else:
+            # Ника нет (клиента нашли по номеру телефона, 2026-12-16) — написать ему некуда.
+            # Чат и партнёр — как обычно, ссылку клиенту пересылает Варвара (лог + алерт).
+            logger.warning("Кейс %s (сделка %s): у клиента нет ника — ссылку на чат передать вручную: %s",
+                           task_id, deal_id, link)
+            await _alert(deal_id, f"Чат по кейсу создан (task_id={task_id}), но у клиента нет ника в "
+                                  f"Telegram — отправьте ему ссылку вручную: {link}")
         await group_creator.send_dm(
             partner_tg_user_id, templates.partner_invite_message(case_text, link)
         )

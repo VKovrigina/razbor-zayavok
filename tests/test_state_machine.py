@@ -1184,3 +1184,109 @@ def test_scheduler_closes_deal_and_moves_to_blocked(repo, monkeypatch):
     assert sent == [state_machine.templates.CLOSING_NO_REPLY]
     assert moves == [22]
     assert repo.get_deal(22).status == Status.CLOSED_NO_REPLY
+
+
+# --- 2026-12-17, сделка 40589137: таймаут amoCRM не оставляет «Полное ТЗ» пустым ---
+
+
+def test_positive_reply_retries_full_spec_field_after_amo_timeout(repo, monkeypatch):
+    _patch_common(monkeypatch)
+    monkeypatch.setattr(
+        state_machine.classify_client, "classify_sync", lambda text, case, last_bot_message: ReplyCategory.POSITIVE
+    )
+    monkeypatch.setattr(state_machine.checklist, "describes_addition_to_case", lambda text: False)
+    attempts = []
+
+    def flaky_set_full_spec_field(deal_id, text):
+        attempts.append(text)
+        if len(attempts) == 1:
+            raise RuntimeError("Read timed out")
+
+    monkeypatch.setattr(state_machine.amo_actions, "set_full_spec_field", flaky_set_full_spec_field)
+    _make_deal_awaiting_reply(repo, 81)
+
+    _handle(81, "да")
+
+    assert len(attempts) == 2
+    assert repo.get_deal(81).status == Status.ESCALATED_POSITIVE
+
+
+# --- 2026-12-17, сделка 40589137: перезапуск между первым сообщением и сообщением о тарифе ---
+
+
+def _make_awaiting_with_first_message(repo, deal_id: int, promised_tariff: bool):
+    _make_deal_awaiting_reply(repo, deal_id)
+    note = state_machine.templates.MESSAGING_TARIFF_CLOSING_NOTE if promised_tariff else "Хотите что-то дополнить?"
+    repo.log_event(deal_id, "out", "telegram", f"Юлия, добрый день!\n...\n{note}\n\nP.S.")
+
+
+def _recover_tariff(snapshot=None):
+    asyncio.run(state_machine.recover_missing_tariff_warnings(snapshot))
+
+
+def test_tariff_recovery_sends_promised_warning(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 82, promised_tariff=True)
+    _recover_tariff()
+    assert calls["replies"] == [state_machine.templates.MESSAGING_TARIFF_WARNING]
+    assert repo.has_outgoing_text(82, state_machine.templates.MESSAGING_TARIFF_WARNING)
+    assert repo.get_deal(82).in_progress is False
+
+
+def test_tariff_recovery_skips_when_warning_already_sent(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 83, promised_tariff=True)
+    repo.log_event(83, "out", "telegram", state_machine.templates.MESSAGING_TARIFF_WARNING)
+    _recover_tariff()
+    assert calls["replies"] == []
+
+
+def test_tariff_recovery_skips_when_not_promised(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 84, promised_tariff=False)
+    _recover_tariff()
+    assert calls["replies"] == []
+
+
+def test_tariff_recovery_skips_when_client_already_replied(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 85, promised_tariff=True)
+    repo.log_event(85, "in", "telegram", "когда ждать ответ?")
+    _recover_tariff()
+    assert calls["replies"] == []
+
+
+def test_tariff_recovery_skips_escalated_deals(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 86, promised_tariff=True)
+    with repo._connect() as conn:
+        conn.execute("UPDATE deals SET status = ? WHERE deal_id = 86", (Status.ESCALATED_POSITIVE.value,))
+    _recover_tariff()
+    assert calls["replies"] == []
+
+
+def test_tariff_recovery_send_failure_unlocks_and_continues(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 87, promised_tariff=True)
+    _make_awaiting_with_first_message(repo, 88, promised_tariff=True)
+
+    async def send_reply(peer_id, text, fallback_username=None):
+        if not calls["replies"]:
+            calls["replies"].append("fail")
+            raise RuntimeError("telegram down")
+        calls["replies"].append(text)
+
+    monkeypatch.setattr(state_machine.telegram_sender, "send_reply", send_reply)
+    _recover_tariff()
+    assert calls["replies"] == ["fail", state_machine.templates.MESSAGING_TARIFF_WARNING]
+    assert repo.get_deal(87).in_progress is False and repo.get_deal(88).in_progress is False
+
+
+def test_tariff_recovery_only_touches_snapshot(repo, monkeypatch):
+    calls = _patch_recovery(monkeypatch)
+    _make_awaiting_with_first_message(repo, 89, promised_tariff=True)
+    snapshot = state_machine.list_missing_tariff_warnings()
+    _make_awaiting_with_first_message(repo, 90, promised_tariff=True)  # свежая — ведёт опрос amoCRM
+    _recover_tariff(snapshot)
+    assert len(calls["replies"]) == 1
+    assert not repo.has_outgoing_text(90, state_machine.templates.MESSAGING_TARIFF_WARNING)
